@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CorOS preset editor</title>
+<style>
+:root { color-scheme: dark; font: 17px system-ui, sans-serif; background: #191b21; color: #f0f3fa; }
+body { max-width: 60rem; padding: 1rem clamp(1rem, 5vw, 3rem); margin: auto; }
+h1 { font-size: clamp(1.65rem, 5vw, 2.4rem); }
+button, input, select { font: inherit; }
+button, select { border: 1px solid #596579; border-radius: .55rem; background: #293342; color: inherit; padding: .65rem .85rem; }
+button[aria-pressed="true"] { background: #214c70; border-color: #83cbff; }
+button:disabled { opacity: .55; }
+input[type="range"] { width: 100%; margin: .8rem 0; accent-color: #83cbff; }
+input[type="number"], input[type="text"] { width: 100%; box-sizing: border-box; padding: .6rem; }
+header, article, .row { padding: 1rem; border: 1px solid #424d60; border-radius: .75rem; margin: .7rem 0; background: #242933; }
+nav, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; }
+p, label { line-height: 1.5; }
+#status { min-height: 1.5em; }
+</style>
+<main>
+<h1>CorOS preset editor</h1>
+<header>
+  <p>Choose a local preset and optionally a catalog. Select a block and scene. Drag or scroll to adjust values. Hold Shift for fine control. Labels are estimates.</p>
+  <div class="actions">
+    <label>Optional catalog <input id="xml" type="file" accept=".xml"></label>
+
+    <label>Preset file <input id="file" type="file" accept=".pb,application/octet-stream"></label>
+    <button id="save" disabled>Download copy</button>
+  </div>
+  <p id="status" role="status"></p>
+</header>
+<h2 id="name" hidden></h2>
+<nav id="blocks" aria-label="Preset blocks"></nav>
+<section id="editor" aria-label="Block controls"></section>
+</main>
+<script>
+'use strict';
+
+const utf8 = new TextDecoder();
+const encoder = new TextEncoder();
+
+function readVarint(data, pos) {
+    let value = 0n;
+    for (let shift = 0n; pos < data.length && shift < 64n; shift += 7n) {
+        const byte = data[pos++];
+        if (shift === 63n && byte > 1) throw Error('Invalid protobuf integer');
+        value |= BigInt(byte & 127) << shift;
+        if (byte < 128) return [value, pos];
+    }
+    throw Error('Truncated protobuf integer');
+}
+
+function writeVarint(value) {
+    const bytes = [];
+    while (value > 127n) {
+        bytes.push(Number(value & 127n) | 128);
+        value >>= 7n;
+    }
+    bytes.push(Number(value));
+    return bytes;
+}
+
+function concat(chunks) {
+    const result = new Uint8Array(chunks.reduce((length, chunk) => length + chunk.length, 0));
+    let offset = 0;
+    for (const chunk of chunks) {
+        result.set(chunk, offset);
+        offset += chunk.length;
+    }
+    return result;
+}
+
+function readMessage(data) {
+    const entries = [];
+    for (let pos = 0; pos < data.length;) {
+        const start = pos;
+        const [tag, afterTag] = readVarint(data, pos);
+        const number = Number(tag >> 3n);
+        const wire = Number(tag & 7n);
+        if (number < 1 || number > 536870911) throw Error('Invalid protobuf field number');
+        let payload = afterTag;
+        let end;
+        if (wire === 0) [, end] = readVarint(data, payload);
+        else if (wire === 1 || wire === 5) end = payload + (wire === 1 ? 8 : 4);
+        else if (wire === 2) {
+            const [length, next] = readVarint(data, payload);
+            if (length > BigInt(data.length - next)) throw Error('Truncated protobuf field');
+            payload = next;
+            end = next + Number(length);
+        } else throw Error('Unknown protobuf wire type');
+        if (end > data.length) throw Error('Truncated protobuf field');
+        entries.push({tag, number, wire, raw: data.subarray(start, end), payload: data.subarray(payload, end)});
+        pos = end;
+    }
+    return entries;
+}
+
+function writeMessage(entries) {
+    return concat(entries.map(entry => {
+        if (!entry.dirty) return entry.raw;
+        const payload = entry.child ? writeMessage(entry.child) : entry.payload;
+        const tag = writeVarint(entry.tag);
+        return entry.wire === 2 ? concat([tag, writeVarint(BigInt(payload.length)), payload])
+                                : concat([tag, payload]);
+    }));
+}
+
+function children(entries, number) {
+    return entries.filter(entry => entry.number === number && entry.wire === 2).map(entry => {
+        entry.child ??= readMessage(entry.payload);
+        return entry;
+    });
+}
+
+function uintField(entries, number, fallback = 0) {
+    const entry = entries.findLast(field => field.number === number && field.wire === 0);
+    return entry ? Number(readVarint(entry.payload, 0)[0]) : fallback;
+}
+
+function parsePreset(bytes) {
+    const root = readMessage(bytes);
+    const blocks = [];
+    for (const [rowIndex, chain] of children(root, 11).entries()) {
+        const row = uintField(chain.child, 14, rowIndex);
+        for (const [slot, block] of children(chain.child, 5).entries()) {
+            const id = uintField(block.child, 1);
+            if (!id) continue;
+            blocks.push({
+                row, column: uintField(block.child, 5, slot), id,
+                parameters: children(block.child, 2).map((param, index) => ({
+                    index: uintField(param.child, 6, index),
+                    values: children(param.child, 5),
+                    parents: [chain, block, param]
+                }))
+            });
+        }
+    }
+    if (!blocks.length) throw Error('No model blocks found in this preset.');
+    const name = root.findLast(entry => entry.number === 2 && entry.wire === 2);
+    return {root, blocks, name: name ? utf8.decode(name.payload) : ''};
+}
+
+function editableValue(scene) {
+    const field = scene?.child.findLast(entry =>
+        (entry.number === 1 && entry.wire === 0) ||
+        (entry.number === 2 && entry.wire === 5) ||
+        (entry.number === 3 && entry.wire === 2));
+    if (!field) return null;
+    const {number, payload} = field;
+    if (number === 1) return {field, type: 'int', value: Number(BigInt.asIntN(32, readVarint(payload, 0)[0]))};
+    if (number === 2) return {field, type: 'float', value: new DataView(payload.buffer, payload.byteOffset, 4).getFloat32(0, true)};
+    return {field, type: 'text', value: utf8.decode(payload)};
+}
+
+function setValue(param, scene, value, next) {
+    let payload;
+    if (value.type === 'float') {
+        if (!Number.isFinite(next) || Math.abs(next) > 3.4028234663852886e38) return false;
+        payload = new Uint8Array(4);
+        new DataView(payload.buffer).setFloat32(0, next, true);
+    } else if (value.type === 'int') {
+        if (!Number.isInteger(next) || next < -2147483648 || next > 2147483647) return false;
+        payload = Uint8Array.from(writeVarint(BigInt.asUintN(64, BigInt(next))));
+    } else payload = encoder.encode(next);
+    value.field.payload = payload;
+    for (const entry of [...param.parents, scene, value.field]) entry.dirty = true;
+    return true;
+}
+
+function element(tag, value, parent) {
+    const node = document.createElement(tag);
+    if (value !== undefined) node.textContent = value;
+    parent?.append(node);
+    return node;
+}
+
+const fileControl = document.querySelector('#file');
+const save = document.querySelector('#save');
+const status = document.querySelector('#status');
+const heading = document.querySelector('#name');
+const navigation = document.querySelector('#blocks');
+const editor = document.querySelector('#editor');
+let preset, filename, selection = 0, sceneIndex = 0;
+
+
+let catalog = Object.create(null);
+document.querySelector('#xml').onchange = async event => {
+    const file = event.target.files[0];
+    if (!file) return;
+    try {
+        if (file.size > 8 * 1024 * 1024) throw Error('File exceeds 8 MB.');
+        const source = await file.text();
+        if (source.includes('<!DOCTYPE')) throw Error('Unsupported document type.');
+        const doc = new DOMParser().parseFromString(source, 'application/xml');
+        if (doc.documentElement.tagName !== 'Models' || doc.querySelector('parsererror'))
+            throw Error('Expected a plain Models XML file.');
+        const items = Object.create(null);
+        for (const m of doc.querySelectorAll('Category > Model')) {
+            const id = m.getAttribute('id');
+            if (!/^\d+$/.test(id)) continue;
+            const names = [...m.querySelectorAll('Parameter')].map(p => p.getAttribute('name'));
+            items[id] = [m.getAttribute('name') || id, names];
+        }
+        if (event.target.files[0] !== file) return;
+        catalog = items;
+        status.textContent = 'Catalog loaded locally. Models: ' + Object.keys(items).length;
+        render();
+    } catch (error) {
+        catalog = Object.create(null);
+        status.textContent = error.message;
+        render();
+    }
+};
+function render() {
+    navigation.replaceChildren();
+    editor.replaceChildren();
+    if (!preset) return;
+    for (const [index, block] of preset.blocks.entries()) {
+        const button = element('button', `${catalog[block.id]?.[0] || block.id} · Row ${block.row + 1} · Slot ${block.column + 1}`, navigation);
+        button.type = 'button';
+        button.setAttribute('aria-pressed', String(selection === index));
+        button.onclick = () => { selection = index; sceneIndex = 0; render(); };
+    }
+    const block = preset.blocks[selection];
+    const panel = element('article', undefined, editor);
+    const [title, names] = catalog[block.id] || ['Model', []];
+    element('h2', `${title} · ${block.id}`, panel);
+    const count = Math.max(0, ...block.parameters.map(param => param.values.length));
+    if (!count) {
+        element('p', 'No saved values for this block.', panel);
+        return;
+    }
+    const sceneLabel = element('label', 'Scene ', panel);
+    const scenes = element('select', undefined, sceneLabel);
+    for (let index = 0; index < count; index++) {
+        const option = element('option', index < 8 ? 'ABCDEFGH'[index] : String(index + 1), scenes);
+        option.value = index;
+    }
+    scenes.value = sceneIndex;
+    scenes.onchange = () => { sceneIndex = Number(scenes.value); render(); };
+    // The 12006 clone lists just two IR selectors. Its base has two
+    // eight-field mic groups and three shared numeric parameters.
+    const cabinet = catalog[12000]?.[1].length >= 19 && block.id === 12006 && block.parameters.length === 20
+        && [1, 9].every(i => editableValue(block.parameters.find(p => p.index === i)?.values[sceneIndex])?.type === 'text');
+    if (cabinet) element('p', 'Estimated labels from cabinet 12000 in the selected XML. Check the parameter index before exporting.', panel);
+    for (const param of block.parameters) {
+        const scene = param.values[sceneIndex];
+        const value = editableValue(scene);
+        const row = element('div', undefined, panel);
+        row.className = 'row';
+        let caption = names.length + 1 === block.parameters.length && names[param.index] || `Parameter ${param.index}`;
+        if (cabinet && param.index < 19) {
+            const group = param.index < 16 ? `Mic ${1 + Math.floor(param.index / 8)} · ` : '';
+            caption = `${group}${catalog[12000][1][param.index]} · #${param.index}`;
+        }
+        const label = element('label', caption, row);
+        if (!value) {
+            element('div', 'No value for this scene', row);
+            continue;
+        }
+        const input = element('input', undefined, label);
+        input.type = value.type === 'text' ? 'text' : 'number';
+        input.step = value.type === 'int' ? '1' : 'any';
+        input.value = value.value;
+        const update = (next) => {
+            if (setValue(param, scene, value, next)) status.textContent = 'Download a copy to keep your changes.';
+        };
+        input.onchange = () => {
+            if (value.type === 'text') update(input.value);
+            else if (input.value !== '' && Number.isFinite(input.valueAsNumber)) update(input.valueAsNumber);
+        };
+        if (value.type === 'float' && value.value >= 0 && value.value <= 1) {
+            const slider = element('input', undefined, row);
+            slider.type = 'range';
+            slider.min = '0'; slider.max = '1'; slider.step = '0.001';
+            slider.value = value.value;
+            slider.setAttribute('aria-label', `${caption} from 0 to 1`);
+            slider.addEventListener('wheel', event => {
+                if (!event.deltaY) return;
+                event.preventDefault();
+                const step = event.shiftKey ? 0.001 : 0.01;
+                slider.value = Math.max(0, Math.min(1, slider.valueAsNumber - Math.sign(event.deltaY) * step));
+                slider.oninput();
+            }, {passive:false});
+            slider.oninput = () => { input.value = slider.value; update(slider.valueAsNumber); };
+            input.addEventListener('change', () => { slider.value = input.value; });
+        }
+    }
+}
+
+fileControl.onchange = async () => {
+    const [file] = fileControl.files;
+    if (!file) return;
+    preset = undefined;
+    heading.hidden = true;
+    save.disabled = true;
+    render();
+    try {
+        if (file.size > 8 * 1024 * 1024) throw Error('File exceeds 8 MB.');
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (fileControl.files[0] !== file) return;
+        preset = parsePreset(bytes);
+        filename = file.name;
+        heading.textContent = preset.name || filename;
+        heading.hidden = false;
+        selection = sceneIndex = 0;
+        save.disabled = false;
+        status.textContent = `Blocks in file: ${preset.blocks.length}`;
+        render();
+    } catch (error) {
+        if (fileControl.files[0] !== file) return;
+        status.textContent = `Could not read file. ${error.message}`;
+    }
+};
+
+save.onclick = () => {
+    const url = URL.createObjectURL(new Blob([writeMessage(preset.root)], {type: 'application/octet-stream'}));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename.replace(/\.pb$/i, '') + '-edited.pb';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+</script>
+</html>

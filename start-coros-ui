@@ -1,0 +1,119 @@
+#!/bin/sh
+set -eu
+
+cd /opt/neuraldsp
+export QWS_DISPLAY=LinuxFb:/dev/fb0
+export QWS_MOUSE_PROTO=LinuxInput
+export TSLIB_FBDEVICE=/dev/fb0
+export TSLIB_CONSOLEDEVICE=none
+export TSLIB_CONFFILE=/etc/ts.conf
+export TSLIB_CALIBFILE=/etc/pointercal
+export QC_SERIAL_NUMBER=/media/p4/qc_sn
+
+for driver_name in /sys/class/input/event*/device/name; do
+    case "$(cat "$driver_name" 2>/dev/null)" in
+        *Tablet*|*tablet*)
+            input_device=${driver_name%/device/name}
+            export QWS_MOUSE_PROTO="LinuxInput:/dev/input/${input_device##*/}"
+            export POINTERCAL_FILE=/tmp/qc-virtio-pointercal
+            printf '%s\n' '799 0 0 0 479 0 32767' > "$POINTERCAL_FILE"
+            break ;;
+    esac
+done
+
+if [ "${QC_UI_COMPAT:-0}" = 1 ]; then
+    # Keep the firmware executable on disk and stage the display-only fix in tmpfs.
+    cp ZenUI /tmp/ZenUI-visual
+    python - /tmp/ZenUI-visual <<'PY'
+import binascii
+import sys
+
+patches = (
+    # Return 0.0 from the parameter scaling helper if its DSP object is absent.
+    (0x4cdf28, "04b02de500b08de2101a07ee1e0a90edc77af8ee270a20ee00d04be204b09de41eff2fe1",
+     "000050e30010a003101a000e1eff2f01101a07ee1e0a90edc77af8ee270a20ee1eff2fe1"),
+    # Return a null graphics parent if the source object was never initialized.
+    (0x4aedd0, "04b02de500b08de2f03d02e3030090e700d04be204b09de41eff2fe1",
+     "000050e3f03d0213030090171eff2fe1010851e31eff2f31f741faea"),
+    # A missing parameter base can reach this getter as a small field offset.
+    (0x4cdb08, "04b02de500b08de2180a90ed00d04be204b09de41eff2fe1",
+     "010a50e30010a033101a003e180a902d1eff2fe10000a0e1"),
+    # Skip the initial write to parameter 10004 when the DSP model is missing.
+    (0x33f5c8, "643194e5000093e50010a0e3a27002eb",
+     "020000eaf04f2de9f08c02eaa27002eb"),
+    # The unused instructions after the two returns above guard this method's
+    # parameter descriptor before entering its original function body.
+    (0x3e2994, "f04f2de9", "113103ea"),
+    # Construct an invalid QVariant when the parameter base is absent.
+    (0x4cd940, "18482de90cb08de2301081e20040a0e11f6dedeb",
+     "010851e330108122216ded2a0010a0e34169edea"),
+    # Use the disabled flag when an optional parameter descriptor is absent.
+    (0x4cde1c, "04b02de500b08de29000d0e500d04be2",
+     "010850e39000d0250000a0331eff2fe1"),
+)
+
+with open(sys.argv[1], 'r+b') as app:
+    for offset, original_hex, patched_hex in patches:
+        original = binascii.unhexlify(original_hex)
+        app.seek(offset)
+        if app.read(len(original)) != original:
+            sys.exit("ZenUI build does not match the GUI compatibility fix")
+        app.seek(offset)
+        app.write(binascii.unhexlify(patched_hex))
+PY
+    mount -o bind /tmp/ZenUI-visual /opt/neuraldsp/ZenUI
+fi
+
+eval "$(dbus-launch --sh-syntax)"
+if [ -f /tmp/qc-peripherals.so ]; then
+    mkdir -p /dev/zendisplay /dev/zjack /dev/zencoder
+    python - /dev/zendisplay/fd /dev/touchinfo \
+        /dev/zjack/soundcard /dev/zjack/soundcard_express1 /dev/zjack/soundcard_express2 \
+        /dev/zjack/soundcard_over1 /dev/zjack/soundcard_over2 /dev/zjack/soundcard_input \
+        /dev/zjack/soundcard_power_button /dev/zencoder/fd /dev/zencoder/volume \
+        /dev/zencoder/tempo /dev/zencoder/tempoctrl <<'PY'
+import os
+import sys
+
+paths = sys.argv[1:] + ['/dev/zencoder/knob_stomp%d' % index for index in range(1, 12)]
+for path in paths:
+    if not os.path.exists(path):
+        os.mkfifo(path, 0o600)
+if not os.path.lexists('/dev/zendisplay-dev'):
+    os.symlink('/dev/zendisplay/fd', '/dev/zendisplay-dev')
+PY
+    printf '%s\n' none > /tmp/qc_display
+fi
+echo "Starting QWSServerProcess and ZenUI"
+if [ -f /tmp/qc-peripherals.so ]; then
+    LD_PRELOAD="libdl.so.2:/tmp/qc-peripherals.so" ./splashScreen/QWSServerProcess -qws &
+else
+    ./splashScreen/QWSServerProcess -qws &
+fi
+sleep 2
+if [ -f /tmp/qc-uio.so ]; then
+    python - <<'PYTHON'
+import os
+for n in range(3):
+    os.mkfifo('/dev/uio%d' % n, 0o600)
+PYTHON
+    export LD_PRELOAD=libdl.so.2:/tmp/qc-uio.so
+elif [ -f /tmp/qc-dsp.so ]; then
+    export LD_PRELOAD=/tmp/qc-dsp.so
+fi
+if [ ! -f /tmp/qc-uio.so ] && [ -f /tmp/qc-peripherals.so ]; then
+    export LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD:}/tmp/qc-peripherals.so"
+fi
+if [ "${QC_WATCHDOG:-0}" = 1 ]; then
+    ./ZenUI &
+    ui=$!
+    unset LD_PRELOAD
+    ./ZenWatchdog &
+    wd=$!
+    echo "[qc-boot] ZenUI=$ui ZenWatchdog=$wd"
+    sleep 5
+    if kill -0 "$wd" 2>/dev/null; then echo "[qc-boot] ZenWatchdog alive"; fi
+    wait "$ui"
+else
+    exec ./ZenUI
+fi

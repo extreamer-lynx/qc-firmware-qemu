@@ -1,0 +1,20 @@
+name: Source checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install host and cross-build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-tk gcc-arm-none-eabi libnewlib-dev nodejs
+      - name: Check scripts, simulated controls and ARM builds
+        run: ./verify.sh
+      - name: Check tracked public files
+        run: python3 check-public.py

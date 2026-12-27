@@ -1,0 +1,89 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    echo "CorOS boot stopped: $*" >&2
+    exec /bin/sh -i
+}
+
+mount -t proc proc /proc || fail "cannot mount proc"
+mount -t sysfs sysfs /sys || fail "cannot mount sysfs"
+mount -t devtmpfs devtmpfs /dev || fail "cannot mount devtmpfs"
+modprobe virtio_mmio || fail "cannot load the virtio transport"
+
+for driver in virtio_blk crc16 mbcache crc32c_generic jbd2 ext4; do
+    insmod "/qc-modules/$driver.ko" || fail "cannot load $driver"
+done
+
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    [ -b /dev/vda4 ] && break
+    sleep 1
+done
+
+case " $(cat /proc/cmdline) " in
+    *" qc.ui=1 "*)
+        modprobe virtio_gpu || fail "cannot load the display driver"
+        insmod /qc-modules/evdev.ko || fail "cannot load the input event driver"
+        modprobe virtio_input || fail "cannot load the tablet driver"
+        start_ui=1
+        ;;
+    *) start_ui=0 ;;
+esac
+
+mkdir -p /coros
+mount -t ext4 /dev/vda1 /coros || fail "cannot mount the CorOS system partition"
+mount -t ext4 /dev/vda4 /coros/media/p4 || fail "cannot mount the CorOS data partition"
+mount -o bind /proc /coros/proc || fail "cannot share proc with CorOS"
+mount -o bind /sys /coros/sys || fail "cannot share sysfs with CorOS"
+mount -o bind /dev /coros/dev || fail "cannot share devtmpfs with CorOS"
+mkdir -p /coros/dev/pts /coros/dev/shm
+mount -t devpts devpts /coros/dev/pts || fail "cannot mount devpts"
+mount -t tmpfs tmpfs /coros/dev/shm || fail "cannot mount shared memory"
+mount -t tmpfs tmpfs /coros/tmp || fail "cannot mount temporary storage"
+
+case " $(cat /proc/cmdline) " in
+    *" qc.wifi=online "*|*" qc.wifi=isolated "*)
+        modprobe virtio_net || fail "cannot load virtio_net"
+        ip link set lo up
+        ip link set eth0 name wlan0 || fail "no virtio NIC"
+        ip link set wlan0 up
+        cp /wifi-control.py /coros/tmp/
+        chroot /coros /bin/sh </wifi-setup || fail "Wi-Fi setup failed"
+        export PATH=/tmp/wifi:$PATH
+        ;;
+esac
+echo "CorOS system and data partitions mounted"
+chroot /coros /bin/busybox | head -1
+if [ "$start_ui" = 1 ]; then
+    cp /start-coros-ui /coros/tmp/start-coros-ui
+    if [ -f /qc-watchdog ]; then export QC_WATCHDOG=1; fi
+    if [ -f /qc-uio.so ]; then cp /qc-uio.so /coros/tmp/qc-uio.so; fi
+    if [ -f /qc-dsp.so ]; then
+        cp /qc-dsp.so /coros/tmp/qc-dsp.so
+    fi
+    if [ -f /qc-peripherals.so ]; then
+        cp /qc-peripherals.so /coros/tmp/qc-peripherals.so
+        if [ -f /send-encoder-event ]; then
+            cp /send-encoder-event /coros/tmp/send-encoder-event
+            chmod +x /coros/tmp/send-encoder-event
+        fi
+    fi
+    case " $(cat /proc/cmdline) " in
+        *" qc.ui_compat=1 "*) export QC_UI_COMPAT=1 ;;
+    esac
+    chroot /coros /bin/sh /tmp/start-coros-ui &
+fi
+
+case " $(cat /proc/cmdline) " in
+    *" qc.panel=1 "*)
+        chroot /coros /usr/bin/python -u /tmp/send-encoder-event stream \
+            </dev/ttyAMA0 >/dev/ttyAMA0 2>&1 || :
+        sync
+        poweroff -f
+        ;;
+esac
+
+echo "Starting CorOS serial shell. Exit the shell to power off."
+chroot /coros /bin/sh -i </dev/ttyAMA0 >/dev/ttyAMA0 2>&1 || :
+sync
+poweroff -f

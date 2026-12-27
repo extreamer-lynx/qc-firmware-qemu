@@ -1,0 +1,95 @@
+#!/usr/bin/python
+"""Send one virtual encoder gesture from the CorOS serial shell."""
+from __future__ import print_function
+
+import argparse
+import os
+import struct
+import sys
+import termios
+import time
+
+
+def send_event(fd, kind, code, value):
+    now = time.time()
+    seconds = int(now)
+    payload = struct.pack('<iiHHi', seconds, int((now - seconds) * 1000000),
+                          kind, code, value)
+    if os.write(fd, payload) != len(payload):
+        raise IOError('Short write to virtual encoder')
+
+
+def send_gesture(gesture, index, steps=None):
+    if gesture == 'volume':
+        if index != 11 or steps is None or not 0 <= steps <= 240:
+            raise ValueError('Volume requires channel 11 and position 0..240')
+        fd = os.open('/dev/zencoder/volume', os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            raw = steps + 2
+            with open('/tmp/qc-volume.new', 'wb') as state:
+                state.write(struct.pack('<I', raw))
+            os.rename('/tmp/qc-volume.new', '/tmp/qc-volume')
+            send_event(fd, 3, 0, raw)
+        finally:
+            os.close(fd)
+        return
+    if not 0 <= index < 11:
+        raise ValueError('Invalid encoder')
+    # The libzenhal enum is zero-based. Its device paths are one-based.
+    path = '/dev/zencoder/knob_stomp{}'.format(index + 1)
+    fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        if gesture == 'turn':
+            send_event(fd, 2, 8, steps & 255)
+        else:
+            send_event(fd, 1, 0x111, 1)
+            time.sleep(.05)
+            send_event(fd, 1, 0x111, 0)
+    finally:
+        os.close(fd)
+
+
+def stream():
+    if sys.stdin.isatty():
+        terminal = termios.tcgetattr(sys.stdin.fileno())
+        terminal[3] &= ~termios.ECHO
+        termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, terminal)
+    sys.stdout.write('[qc-panel] serial input ready\n')
+    while True:
+        line = sys.stdin.readline(64)
+        if not line:
+            return
+        if not line.endswith('\n'):
+            while line and not line.endswith('\n'):
+                line = sys.stdin.readline(64)
+            continue
+        try:
+            _, gesture, index, steps = line.split()
+            if _ != 'qc' or gesture not in ('turn', 'tap', 'volume'):
+                continue
+            index, steps = int(index), int(steps)
+            if gesture != 'volume' and not -127 <= steps <= 127:
+                continue
+            send_gesture(gesture, index, steps)
+            sys.stdout.write('[qc-panel] accepted {} {} {}.\n'.format(gesture, index, steps))
+        except (ValueError, IOError, OSError) as error:
+            print('[qc-panel] input unavailable: {}'.format(error))
+
+
+def main():
+    if sys.argv[1:] == ['stream']:
+        return stream()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('gesture', choices=('turn', 'tap', 'volume'))
+    parser.add_argument('index', type=int, choices=range(12))
+    parser.add_argument('steps', type=int, nargs='?', default=None)
+    args = parser.parse_args()
+    if args.gesture == 'turn' and (args.steps is None or not -127 <= args.steps <= 127 or not args.steps):
+        parser.error('turn requires a nonzero step count between -127 and 127')
+    if args.gesture == 'tap' and args.steps is not None:
+        parser.error('tap takes only the encoder index')
+    send_gesture(args.gesture, args.index, args.steps)
+
+
+if __name__ == '__main__':
+    main()

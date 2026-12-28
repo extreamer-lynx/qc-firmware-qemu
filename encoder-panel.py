@@ -63,7 +63,7 @@ class Qemu:
                 lines = pending.split(b"\n")
                 pending = lines.pop()[-8192:]
                 for line in lines:
-                    if b"[qc-panel]" in line or b"Module loading complete" in line:
+                    if any(tag in line for tag in (b"[qc-panel]", b"Module loading complete", b"[qc-sharc] core=")):
                         self.events.put(("serial", line.decode(errors="replace").strip()))
         except OSError:
             return
@@ -202,6 +202,10 @@ class Panel:
         self.knobs.bind("<ButtonRelease-1>", self.release)
         tk.Label(deck, textvariable=self.status, fg="#9ed8ff", bg="#151924",
                  anchor="w").pack(fill="x")
+        self.dsp_status = tk.StringVar(value="Virtual SHARC · Waiting for modules")
+        if os.environ.get("QC_MODELREPO"):
+            tk.Label(deck, textvariable=self.dsp_status, fg="#88e5ba", bg="#151924",
+                     anchor="w").pack(fill="x")
         self.draw()
         self.window.after(30, self.update)
 
@@ -353,6 +357,12 @@ class Panel:
                 kind, value = self.vm.events.get_nowait()
                 if kind == "error":
                     self.status.set(value)
+                elif match := re.search(
+                        r"\[qc-sharc\] core=(\d+) slot=(\d+) model=(\d+) op=(\w+) (.+)", value):
+                    core, slot, model, op, detail = match.groups()
+                    if model in ("14000", "12000"):
+                        self.dsp_status.set(
+                            f"Virtual SHARC {int(core)+1} · Slot {slot} · Model {model} · {detail}")
                 elif "Module loading complete" in value and not self.ready:
                     self.ready = True
                     self.status.set("Controls ready")

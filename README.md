@@ -2,7 +2,7 @@
 
 Run the Quad Cortex touchscreen interface from your own CorOS 3.1.0 disk image on a virtual ARM machine. The desktop panel displays the guest framebuffer and sends mouse gestures to ZenUI.
 
-**Current status** • Touch, preset navigation, encoder gestures and the virtual volume knob work in the tested configuration. Audio processing and the stock effect catalog are unavailable. Presets can open with empty effect slots.
+**Current status** • Touch, preset navigation, encoder gestures and the virtual volume knob work in the tested configuration. An optional plain XML catalog enables block editing inside ZenUI. Without it, the stock catalog can fail and leave empty slots. Audio processing is unavailable.
 
 This independent research project has no affiliation with Neural DSP. Bring your own disk image. The repository contains source code and documentation only.
 
@@ -49,12 +49,23 @@ Networking defaults to off. **CorOS WiFi.command** and `./run-coros.sh wifi` exp
 
 The optional browser editor accepts local protobuf presets and a plain XML catalog. It saves a separate copy. Its changes stay outside ZenUI. Labels inferred from a different firmware version may be inaccurate.
 
+## Edit blocks in ZenUI
+
+For a single offline launch, keep your own trusted plain XML catalog at `ModelRepo-4.0.1.xml` in this directory and open **CorOS Models.command**. The launcher builds missing or outdated guest adapters, then starts the touchscreen panel, watchdog, UIO and virtual SHARC modules. The disk image, kernel and prepared initramfs are still required. To use another catalog path run
+
+```sh
+QC_MODELREPO=/path/to/ModelRepo.xml "./CorOS Models.command"
+```
+
+The launcher runs offline. Dismiss the Wi-Fi alert with **OK** if it appears. Tap a block and drag a knob vertically. In a cab editor you can drag the microphone dots. The Virtual SHARC line displays the last received parameter for the two supported DSP models. Float values may use a normalized scale. Changes stay in the temporary VM. See [catalog import and limitations](docs/preset-import.md#local-xml-in-zenui) for the tested combination.
+
 ## Development
 
 Run `./verify.sh` with Node.js, Python with Tk and the Arm toolchain installed. This checks shell and JavaScript syntax, exercises volume and Wi-Fi simulation, and builds all three guest libraries. No firmware or graphical session is required. The GitHub Actions workflow also checks tracked files for accidental private data. Full guest boot tests require local inputs.
 
 - [Boot setup and troubleshooting](docs/boot-inputs.md)
 - [DSP transport and simulated interrupts](docs/dsp-transport.md)
+- [ZenJack pinout and board revisions](docs/zenjack-pinout.md)
 - [Model catalog and USB message direction](docs/modelrepo-usb.md)
 - [Preset import, compiler and scene values](docs/preset-import.md)
 - [Contribution and release checks](CONTRIBUTING.md)

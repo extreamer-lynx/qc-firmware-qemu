@@ -57,6 +57,7 @@ chroot /coros /bin/busybox | head -1
 if [ "$start_ui" = 1 ]; then
     cp /start-coros-ui /coros/tmp/start-coros-ui
     if [ -f /qc-watchdog ]; then export QC_WATCHDOG=1; fi
+    if [ -f /qc-catalog.xml ]; then cp /qc-catalog.xml /coros/tmp/; fi
     if [ -f /qc-uio.so ]; then cp /qc-uio.so /coros/tmp/qc-uio.so; fi
     if [ -f /qc-dsp.so ]; then
         cp /qc-dsp.so /coros/tmp/qc-dsp.so

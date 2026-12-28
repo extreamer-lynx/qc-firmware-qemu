@@ -6,7 +6,7 @@ import subprocess
 def git(*args):
     return subprocess.check_output(['git', *args])
 
-special = {'.gitignore', '.gitattributes', '.github/workflows/checks.yml',
+special = {'docs/zenjack-pinout.svg', '.gitignore', '.gitattributes', '.github/workflows/checks.yml',
            'init-coros', 'start-coros-ui', 'send-encoder-event', 'wifi-setup'}
 extensions = {'.c', '.h', '.py', '.sh', '.command', '.md', '.html'}
 for raw in git('ls-files','-z').split(b'\0'):

@@ -6,6 +6,11 @@ for file in *.command *.sh init-coros start-coros-ui wifi-setup; do
 done
 python3 -m py_compile *.py send-encoder-event
 python3 test-volume.py
+python3 test-catalog.py
+stage=$(mktemp -d "${TMPDIR:-/tmp}/qc-state.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror test-sharc.c -o "$stage/test-sharc"
+"$stage/test-sharc"
 python3 test-wifi.py
 node -e '
 const html = require("fs").readFileSync("preset-editor.html","utf8");

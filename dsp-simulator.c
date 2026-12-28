@@ -41,6 +41,7 @@ struct bulk_start_reply {
 #endif
 #ifdef QC_UIO
 #include "peripherals.c"
+#include "sharc-state.h"
 /* One pending bitmap per core, consumed by ZenUI's native RX thread. */
 static uint32_t pending[4];
 static struct bulk_start_reply rx[4];
@@ -130,6 +131,9 @@ static int acknowledge_transport(unsigned core, const uint8_t *data, int size)
         return 0;
 
     unsigned type = data[0];
+#ifdef QC_UIO
+    sharc_accept(core,data,(unsigned)size);
+#endif
 #ifdef QC_TRACE_PRESET
     /* Log the slot and parameter traffic before synchronous replies. */
     if (type == 0x1c || type == 0x1d || type == 2 || type == 3) {
@@ -213,6 +217,10 @@ static void install_empty_catalog_result(void)
 
 #endif
 
+#ifdef QC_UIO
+#include "local-catalog.h"
+#endif
+
 struct hook {
     uintptr_t entry;
     uint32_t expected[2];
@@ -230,7 +238,15 @@ static void install_simulator(void)
 {
     /* Only ZenUI owns these ARM addresses. Do not inject into Qt child processes. */
     unsetenv("LD_PRELOAD");
+#ifdef QC_UIO
+    catalog_file=fopen("/tmp/qc-catalog.xml","rb");
+#endif
     const struct hook hooks[] = {
+#ifdef QC_UIO
+        {0x40e484, {0xe92d4ff0,0xed2d8b04}, catalog_file ? (uintptr_t)import_catalog : 0},
+        {0x712e1c, {0xe92d4ff0,0xe28db020}, catalog_file ? (uintptr_t)discover_virtual : 0},
+        {0x70a7a0, {0xe92d4ff0,0xe28db020}, catalog_file ? (uintptr_t)load_virtual : 0},
+#endif
         {dsp_send_address, {0xe92d48f0, 0xe28db014}, (uintptr_t)simulate_send},
         {shared_send_address, {0xe92d4ff0, 0xed2d8b02}, (uintptr_t)simulate_shared_send},
         {soc1_ready_address, {0xe52db004, 0xe28db000}, (uintptr_t)report_ready},
@@ -244,12 +260,14 @@ static void install_simulator(void)
     };
     for (unsigned i = 0; i < sizeof hooks / sizeof hooks[0]; ++i) {
         const struct hook *hook = &hooks[i];
+        if (!hook->replacement) continue;
         uint32_t *code = (uint32_t *)hook->entry;
         if (code[0] != hook->expected[0] || code[1] != hook->expected[1])
             fail_install(hook->entry);
     }
     for (unsigned i = 0; i < sizeof hooks / sizeof hooks[0]; ++i) {
         const struct hook *hook = &hooks[i];
+        if (!hook->replacement) continue;
         uint32_t *code = (uint32_t *)hook->entry;
         void *page = (void *)(hook->entry & ~4095u);
         if (mprotect(page, 4096, 7))

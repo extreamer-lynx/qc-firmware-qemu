@@ -57,6 +57,10 @@ if [ "$wifi" != off ] || { [ "$mode" != shell ] && { [ "$dsp_sim" = 1 ] || [ "$p
         touch "$scratch/overlay/qc-watchdog"
     fi
     if [ "${QC_UIO:-0}" = 1 ]; then
+        if [ -n "${QC_MODELREPO:-}" ]; then
+            cp "$QC_MODELREPO" "$scratch/overlay/qc-catalog.xml"
+            python3 validate-catalog.py "$scratch/overlay/qc-catalog.xml"
+        fi
         cp "${QC_UIO_LIBRARY:-$here/qc-uio-armhf.so}" "$scratch/overlay/qc-uio.so"
     elif [ "$dsp_sim" = 1 ]; then
         cp "${QC_DSP_SIM_LIBRARY:-$here/qc-dsp-armhf.so}" "$scratch/overlay/qc-dsp.so"

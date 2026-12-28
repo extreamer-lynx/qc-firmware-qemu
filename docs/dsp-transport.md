@@ -31,7 +31,15 @@ Observed ARM requests use little-endian values. The first three bytes identify o
 | 0x02 | Single float value |
 | 0x03 | Single integer value |
 
-For module starts the simulator replies with 0x0c and per-core started and failed bitmaps. The test preset generated four routing modules (22002). A successful module-start log alone does not prove that effects loaded.
+For module starts the simulator replies with 0x0c and per-core started and failed bitmaps. The baseline without virtual effects generated four routing modules (22002). A successful module-start log alone does not prove that effects loaded.
+
+## Virtual module path
+
+The GUI catalog and compiler module list are separate. For CorOS 3.1.0, the graph builder calls 0x70B4E0 at 0x4052A0 to look up IDs in a tree at compiler offset 388. Missing entries drop out before packet construction. The cabinet path at 0x40562C resolves the preset clone 12006 to DSP base 12000 in Stevie T.
+
+With the local XML and both descriptors present, the UIO adapter registers control-only models 14000 and 12000 after native discovery. Their names at compiler offset 7092 must be distinct. The allocation pass compares module names at 0x70D530. Two empty names produced two instances of 14000 in the initial experiment. The virtual loader at 0x70A7A0 returns a model handle for each simulated module. ZenUI builds and sends the 0x1C records itself. Internal routing stays in the graph.
+
+The simulator indexes state by wire core, slot and parameter. A start resets that slot. Bulk and single writes retain their 32-bit payloads and type. Each virtual module supports 256 parameter indices. No SHARC binary executes. The UI uses one-based core numbers while serial messages use zero-based indices. Compiler layout positions and transport slots can differ because the graph includes internal modules.
 
 ## Local tracing
 

@@ -29,3 +29,13 @@ guest = runpy.run_path('send-encoder-event')
 with patch('os.write', return_value=16) as write:
     guest['send_event'](55, 3, 0, 194)
     assert struct.unpack('<iiHHi', write.call_args.args[1])[2:] == (3, 0, 194)
+
+# Replay a guest parameter receipt into the real panel update path.
+import queue
+control.vm.take_frame.return_value = None
+control.vm.events = queue.Queue()
+control.vm.events.put(('serial', '[qc-sharc] core=1 slot=1 model=12000 op=02 param=5 float=4.2'))
+control.dsp_status = Mock()
+control.window = Mock()
+control.update()
+control.dsp_status.set.assert_called_once_with('Virtual SHARC 2 · Slot 1 · Model 12000 · param=5 float=4.2')
